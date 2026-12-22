@@ -1,0 +1,252 @@
+{
+  "schema_version": "1.0",
+  "description": "GaussDB / openGauss C++ 内核架构对称族映射表（含 1-hop 跨模块关联边），供举一反三引擎零依赖本地加载。",
+  "families": [
+    {
+      "id": "storage_engines",
+      "name": "表存储引擎族（Astore / Ustore / Cstore / MOT / HBStore）",
+      "related_families": ["ustore_undo_recycle", "btree_index_family", "transaction_locks_ipc"],
+      "paths": [
+        "src/gausskernel/storage/access/heap",
+        "src/gausskernel/storage/access/ustore",
+        "src/gausskernel/storage/cstore",
+        "src/gausskernel/storage/mot",
+        "src/gausskernel/storage/access/hbstore"
+      ],
+      "hint": "元组可见性、MVCC、vacuum/prune、undo/redo、页锁与 buffer pin 类缺陷在任一存储引擎修复后，极易在其他平行存储引擎复现。"
+    },
+    {
+      "id": "ustore_undo_recycle",
+      "name": "Ustore Undo、回滚与页面回收子系统",
+      "paths": [
+        "src/gausskernel/storage/access/ustore/undo",
+        "src/gausskernel/storage/access/ustore/knl_uheap.cpp",
+        "src/gausskernel/storage/access/ustore/knl_upage.cpp",
+        "src/gausskernel/storage/access/ustore/knl_uvisibility.cpp",
+        "src/gausskernel/storage/access/ubtree/ubtrecycle.cpp"
+      ],
+      "hint": "Ustore 的 TD 槽位管理、undo 链遍历、异步回滚与 UBTree 回收队列共享 XID/CSN 可见性与崩溃恢复幂等不变量。"
+    },
+    {
+      "id": "btree_index_family",
+      "name": "B-Tree 与二级索引族",
+      "related_families": ["shared_storage_dms_dss_dcf", "threadpool_session_guc", "transaction_locks_ipc"],
+      "paths": [
+        "src/gausskernel/storage/access/nbtree",
+        "src/gausskernel/storage/access/ubtree",
+        "src/gausskernel/storage/access/ubtreepcr",
+        "src/gausskernel/storage/access/cbtree",
+        "src/gausskernel/storage/access/gin",
+        "src/gausskernel/storage/access/gist",
+        "src/gausskernel/storage/access/hash",
+        "src/gausskernel/storage/access/spgist",
+        "src/gausskernel/storage/access/datavec"
+      ],
+      "hint": "nbtree、ubtree、ubtreepcr 与 cbtree 同源演化。根页缓存、页分裂/删除、latch 耦合、回收队列及 WAL redo 修复必须同步核查兄弟索引。"
+    },
+    {
+      "id": "execution_engines",
+      "name": "执行引擎族（行存 / 向量化 / OpFusion / LightProxy / Codegen）",
+      "related_families": ["join_operators", "threadpool_session_guc"],
+      "paths": [
+        "src/gausskernel/runtime/executor",
+        "src/gausskernel/runtime/vecexecutor",
+        "src/gausskernel/runtime/opfusion",
+        "src/gausskernel/runtime/codegen"
+      ],
+      "sibling_files": [
+        "src/gausskernel/runtime/executor/lightProxy.cpp",
+        "src/gausskernel/runtime/opfusion/opfusion.cpp",
+        "src/common/backend/utils/cache/plancache.cpp",
+        "src/gausskernel/process/tcop/postgres.cpp"
+      ],
+      "hint": "行存执行器、向量化执行器、OpFusion（DN bypass）、lightProxy（ENABLE_MULTIPLE_NODES 下 CN bypass）与 LLVM codegen 构成平行执行路径，Portal 生命周期、rescan/reset 及表达式语义必须一致。"
+    },
+    {
+      "id": "join_operators",
+      "name": "Join 算子与落盘路径（行存与向量化）",
+      "paths": [
+        "src/gausskernel/runtime/executor/nodeHashjoin.cpp",
+        "src/gausskernel/runtime/executor/nodeHash.cpp",
+        "src/gausskernel/runtime/executor/nodeMergejoin.cpp",
+        "src/gausskernel/runtime/executor/nodeNestloop.cpp",
+        "src/gausskernel/runtime/vecexecutor/vecnode/vechashjoin.cpp",
+        "src/gausskernel/runtime/vecexecutor/vecnode/vecmergejoin.cpp",
+        "src/gausskernel/runtime/vecexecutor/vecnode/vecnestloop.cpp",
+        "src/gausskernel/optimizer/path/joinpath.cpp",
+        "src/gausskernel/optimizer/plan/createplan.cpp"
+      ],
+      "hint": "JoinType 枚举处理（尤其 GaussDB 扩展的 JOIN_RIGHT_ANTI_FULL / JOIN_RIGHT_SEMI / JOIN_RIGHT_ANTI / JOIN_RIGHT）常在桶解链、match 标志重置、rescan 复用及落盘分支遗漏。"
+    },
+    {
+      "id": "replication_channels",
+      "name": "复制与逻辑解码通道",
+      "related_families": ["wlm_internode_protocol"],
+      "paths": [
+        "src/gausskernel/storage/replication/walsender.cpp",
+        "src/gausskernel/storage/replication/datasender.cpp",
+        "src/gausskernel/storage/replication/walreceiver.cpp",
+        "src/gausskernel/storage/replication/datareceiver.cpp",
+        "src/gausskernel/storage/replication/libpqwalreceiver.cpp",
+        "src/gausskernel/storage/replication/shared_storage_walreceiver.cpp",
+        "src/gausskernel/storage/replication/subscription_walreceiver.cpp",
+        "src/gausskernel/storage/replication/basebackup.cpp",
+        "src/gausskernel/storage/replication/logical",
+        "src/gausskernel/storage/replication/dcf",
+        "src/gausskernel/storage/replication/heartbeat",
+        "src/common/interfaces/libpq",
+        "src/bin/pg_basebackup"
+      ],
+      "hint": "协议分帧、消息长度上限、载荷边界校验、槽位清理及断连/超时错误路径在 sender/receiver 与物理/逻辑/共享存储复制通道间高度对称。"
+    },
+    {
+      "id": "shared_storage_dms_dss_dcf",
+      "name": "共享存储与一致性组件（DMS / DSS / DDES / DCF）",
+      "paths": [
+        "src/gausskernel/ddes",
+        "src/gausskernel/storage/dss",
+        "src/gausskernel/storage/xlog_share_storage",
+        "src/gausskernel/storage/buffer",
+        "src/gausskernel/storage/replication/ss_cluster_replication.cpp"
+      ],
+      "hint": "DMS buffer 所有权/reform、DSS IO 路径与 DCF 一致性钩子共享集群状态不变量、reform 故障恢复及 PGPROC/逻辑 TID 索引假设。"
+    },
+    {
+      "id": "cstore_compression",
+      "name": "列存 CStore 与 HTAP 压缩/编解码器",
+      "paths": [
+        "src/gausskernel/storage/cstore/compression",
+        "src/gausskernel/storage/cstore",
+        "src/gausskernel/storage/htap"
+      ],
+      "hint": "RLE/repeat、Delta、字典（DicCoder/StringCoder）、LZ4/Zlib/Zstd 及 Numeric/Int/String 编解码器共享整数位宽（uint16 vs uint32）、CU 行数上限（60k vs >=65536）与解压边界假设。"
+    },
+    {
+      "id": "threadpool_session_guc",
+      "name": "多线程 / 线程池 / Session / Instance / GUC 状态隔离",
+      "paths": [
+        "src/common/backend/utils/misc/guc.cpp",
+        "src/common/backend/utils/misc/guc",
+        "src/common/backend/utils/misc/guc-file.l",
+        "src/gausskernel/process/threadpool",
+        "src/gausskernel/process/globalplancache",
+        "src/gausskernel/process/postmaster",
+        "src/common/backend/utils/init/postinit.cpp"
+      ],
+      "hint": "openGauss/GaussDB 为多线程架构（非 PG 多进程）。重点核查线程初始化、SIGHUP 重载、assign_hook/check_hook 副作用、会话切换及 GPC 共享期间 g_instance / u_sess / t_thrd 间的隔离与竞争。"
+    },
+    {
+      "id": "ddl_expression_privilege",
+      "name": "DDL、系统表、表达式树与权限解析",
+      "related_families": ["htap_imcs_ddl", "partition_online_ddl", "job_scheduler_events"],
+      "paths": [
+        "src/common/backend/catalog",
+        "src/gausskernel/optimizer/commands",
+        "src/gausskernel/optimizer/rewrite",
+        "src/gausskernel/optimizer/prep",
+        "src/gausskernel/optimizer/util/clauses.cpp"
+      ],
+      "hint": "属主/权限/search_path/表达式遍历器（FuncExpr vs OpExpr/ScalarArrayOpExpr/CoerceViaIO）及原始树 vs 计划树语义差异，常在索引、tablecmds、触发器、视图、物化视图与 online_ddl 间出现兄弟缺陷。"
+    },
+    {
+      "id": "partition_online_ddl",
+      "name": "分区与在线 DDL 操作",
+      "paths": [
+        "src/gausskernel/optimizer/commands/online_ddl",
+        "src/gausskernel/optimizer/commands/tablecmds.cpp",
+        "src/gausskernel/optimizer/commands/indexcmds.cpp",
+        "src/common/backend/utils/cache/partcache.cpp"
+      ],
+      "hint": "Merge/Split/Exchange/Truncate 分区操作与 online DDL delta-log 回放共享分区锁顺序、元数据失效及遗漏 return/错误处理等对称风险。"
+    },
+    {
+      "id": "transaction_locks_ipc",
+      "name": "事务管理、LWLock、重量级锁与 IPC",
+      "paths": [
+        "src/gausskernel/storage/access/transam",
+        "src/gausskernel/storage/lmgr",
+        "src/gausskernel/storage/ipc",
+        "src/gausskernel/storage/buffer",
+        "src/common/backend/utils/resowner/resowner.cpp"
+      ],
+      "hint": "2PC prepare/commit/abort、子事务回滚、LWLock 加解锁配对及 latch 顺序需横跨 PG_TRY/PG_CATCH 异常路径与备机恢复路径核查。"
+    },
+    {
+      "id": "job_scheduler_events",
+      "name": "DBE_SCHEDULER、定时任务、凭据与 SQL 事件",
+      "related_families": ["external_command_exec", "fenced_udf_admin_builtins"],
+      "paths": [
+        "src/common/backend/catalog/gs_job_attribute.cpp",
+        "src/common/backend/catalog/gs_job_argument.cpp",
+        "src/common/backend/catalog/pg_job.cpp",
+        "src/gausskernel/process/job",
+        "src/gausskernel/optimizer/commands/eventcmds.cpp",
+        "src/common/backend/utils/adt/dbe_scheduler.cpp"
+      ],
+      "hint": "任务创建（create_job_1..4_internal / create_job_raw / CreateEventCommand）、属性修改（set_attribute_* / set_job_attribute / ALTER EVENT）、凭据校验及角色重命名/回收清理共享 OID vs Name 身份表示及读写可见性门禁。"
+    },
+    {
+      "id": "wlm_internode_protocol",
+      "name": "WLM、Pooler 与节点间二进制协议解析",
+      "related_families": ["replication_channels"],
+      "paths": [
+        "src/gausskernel/cbb/workload",
+        "src/common/backend/pgxc_single/pool",
+        "src/gausskernel/cbb/communication",
+        "src/lib/cm_communication"
+      ],
+      "hint": "节点间二进制协议读取帧长（get_message）及线内嵌入计数/长度（pq_getmsgint/pq_getmsgint64）时，必须在 palloc + memcpy 前将嵌入尺寸与剩余帧字节数对齐校验。"
+    },
+    {
+      "id": "htap_imcs_ddl",
+      "name": "HTAP / IMCStore 与 DDL 多阶段 Pass 顺序守卫",
+      "related_families": ["ddl_expression_privilege", "cstore_compression"],
+      "paths": [
+        "src/gausskernel/storage/htap",
+        "src/gausskernel/optimizer/commands/tablecmds.cpp",
+        "src/gausskernel/storage/access/common/reloptions.cpp",
+        "src/gausskernel/storage/access/transam/xact.cpp"
+      ],
+      "hint": "ATController 在 Phase 1 执行全部 ATPrepCmd 守卫后再按升序执行 Phase 2（AT_PASS_ADD_CONSTR=7 先于 AT_PASS_MISC=9）；校验 RelHasImcs 或 reloptions（如 collate）的 DDL 守卫必须经受多子命令组合与 reloption setter 考验。"
+    },
+    {
+      "id": "fenced_udf_admin_builtins",
+      "name": "Fenced UDF、管理类内置函数与升级/initdb ACL 一致性",
+      "related_families": ["external_command_exec", "ddl_expression_privilege"],
+      "paths": [
+        "src/gausskernel/process/postmaster/fencedudf.cpp",
+        "src/common/backend/utils/adt/misc.cpp",
+        "src/gausskernel/storage/access/transam/xlogfuncs.cpp",
+        "src/common/backend/utils/adt/genfile.cpp",
+        "src/include/catalog/upgrade_sql"
+      ],
+      "hint": "新建集群（initdb）下 pg_catalog 内置函数默认对 PUBLIC 开放 EXECUTE；危险分支（kill/popen/system/signal/xlog）必须做运行时 superuser()/角色校验，升级 SQL 的 REVOKE 必须与 initdb 及合法只读监控分支保持一致。"
+    },
+    {
+      "id": "external_command_exec",
+      "name": "外部进程与 Shell 命令执行（system / popen / execvp）",
+      "related_families": ["job_scheduler_events", "fenced_udf_admin_builtins"],
+      "paths": [
+        "src/gausskernel/process/job/gs_job_manager.cpp",
+        "src/gausskernel/process/postmaster/fencedudf.cpp",
+        "src/common/backend/catalog/pg_proc.cpp",
+        "src/common/backend/tsearch/ts_utils.cpp",
+        "src/gausskernel/process/postmaster/pgarch.cpp",
+        "src/gausskernel/storage/access/transam/xlog.cpp",
+        "src/gausskernel/process/postmaster/twophasecleaner.cpp",
+        "src/gausskernel/process/postmaster/postmaster.cpp",
+        "src/gausskernel/process/threadpool/threadpool_controler.cpp"
+      ],
+      "hint": "重点核查 Shell 元字符转义、popen/system 相比 fork+execvp argv 隔离的注入风险，以及同一不可信输入（action/path/argument）在兄弟 SQL/解释器序列化路径上的逃逸。"
+    }
+  ],
+  "lifecycle_checklists": [
+    "Axis 0：种子修复自身是否存在等价旁路通道（assign_hook、check_hook、OpExpr、内联重写、多子命令组合）或过度限制回归？",
+    "正常返回路径 vs PG_TRY / PG_CATCH / ereport(ERROR) siglongjmp 异常路径",
+    "Commit 路径 vs 事务 Abort / 子事务 Abort / PortalDrop / Rescan / Reset 路径",
+    "主机写路径 vs 备机 XLog Redo / Undo / 崩溃恢复 / DMS Reform 路径",
+    "单机（DN）路径 vs 分布式（#ifdef ENABLE_MULTIPLE_NODES，CN/DN）路径",
+    "非线程池路径 vs 线程池（ThreadPool）会话 attach/detach/reuse 路径",
+    "HashTable/Cache 插入 vs 覆盖、重命名、移除及 MemoryContextDelete 析构顺序"
+  ]
+}
