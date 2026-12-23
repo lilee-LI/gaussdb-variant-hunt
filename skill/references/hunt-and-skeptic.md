@@ -1,4 +1,4 @@
-# 缺陷契约、单波并行互斥猎杀与 7 维反证协议 (`v2.2`)
+# 缺陷契约、单波并行互斥猎杀与 7 维反证协议 (`v2.3`)
 
 ---
 
@@ -61,7 +61,8 @@ defect_contract:
   3. 同步回报该补丁是否属于 `symptom_guard`（打地鼠式堵入口）。
 - **Hunter B（`Axis B + Axis C`）** — 仅负责 `hunter_partitions.wave1_hunter_b`（**严禁重读 Hunter A 的文件**）：
   1. 优先读 `origin_archaeology` 同源提交改过的兄弟文件（copy-paste 缺陷最高命中区）；
-  2. 核查 `historical_cochange_files`、`caller_cooccurrence` 与 `matched_symmetry_families`。
+  2. 核查 `guard_and_switch_signals`（新增守卫/枚举分支）、`historical_cochange_files`、`caller_cooccurrence` 与 `matched_symmetry_families`；
+  3. **缺失守卫 / 漏分支补集检索法则**：当补丁新增了守卫条件（如 `if (!enable_ustore)`）或枚举分支（如 `case UUIDOID:`）时，核心目标是找**“执行了同一受保护操作（如裸访 `uZones[...]`、调用 `GetUndoZone`、或 `switch(typeId)`），却缺失该守卫/分支”的补集**。
 - **Hunter C（`Axis D` / 坏状态消费者 — 与 A/B 同批并发，仅在 `symptom_guard` 或跨模块协议/安全边界且 `wave2_escalation_pool` 非空时派发）**：
   1. 若 `fix_nature == "symptom_guard"`：以根因坏状态（如 `uZones[zid]` 直访、`zids[]` 消费）为单一靶点跨模块穷举未守卫消费者；
   2. 否则按 `hunter_partitions.wave2_escalation_pool` 排查 1-hop 跨模块语义兄弟（严禁与 A/B 重叠）。

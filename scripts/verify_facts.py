@@ -16,7 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from extract_seed import load_kernel_facts, load_symmetry_map  # noqa: E402
+from extract_seed import load_kernel_facts, load_symmetry_map, resolve_data_dir  # noqa: E402
 
 _GENERIC_TOKENS = {
     "gaussdb", "opengauss", "postgresql", "thread_local", "read_only",
@@ -182,7 +182,7 @@ def main() -> int:
         print(json.dumps({"status": "FAIL", "error": f"Repo directory not found: {repo_path}"}), file=sys.stderr)
         return 2
 
-    data_dir = Path(args.data_dir).resolve() if args.data_dir else DEFAULT_DATA_DIR
+    data_dir = resolve_data_dir(args.data_dir)
     facts = load_kernel_facts(data_dir)
     report = verify_facts_against_repo(facts, repo_path)
 

@@ -3,12 +3,12 @@ name: gaussdb-variant-hunt
 description: >-
   纯粹、零外部知识库依赖的 GaussDB / openGauss C++ 内核单 Bug “举一反三”引擎（variant analysis /
   sibling bug hunting）。同时支持修后补丁审计（`--commit` / `--diff`）与修前根因设计面排查（`--location`）。
-  v2.2 采用“改动原子拆分（I1..Ik）+ 0-Token 同源考古与互斥分片 + 单波并行 2/3 路互斥猎杀 + 0-Token 合并封顶机械核验预打包”。
+  v2.3 采用“改动原子拆分（I1..Ik）+ 缺失守卫/漏分支补集信号 + 0-Token 同源考古与互斥分片 + 单波并行 2/3 路互斥猎杀 + 0-Token 合并封顶机械核验 + 冷启动领域脚本”。
   触发词：“举一反三”、“同类问题排查”、“排查同类bug”、“变体分析”、“修完这个bug查一下其他地方”、
   “还没修”、“刚定位到根因”、“修之前帮我举一反三”、“充分排查”、“variant analysis”、“sibling bug”。
 ---
 
-# GaussDB / openGauss 单 Bug 举一反三引擎 (`v2.2`)
+# GaussDB / openGauss 单 Bug 举一反三引擎 (`v2.3`)
 
 面向 GaussDB / openGauss C++ 数据库内核的**独立、高召回、控成本、零误报**举一反三 Skill。内置 17 个架构对称族映射（`data/symmetry-map.json`）与 18 条内核事实基线（`data/kernel-facts.md`），不依赖任何外部错误知识库。
 
@@ -47,7 +47,7 @@ python "<skill-dir>/scripts/extract_seed.py" --repo "<repo-path>" \
   --location "<rel-path>[:<line>|<start>-<end>]" [--func "<func-name>"] [--symbol "<sym>"] [--rca "<根因简述>"]
 ```
 
-`extract_seed.py` v2.0 一次输出 `schema_version: "2.0"` JSON：含 `scope_hint`、`origin_archaeology`（`git blame` 同源提交与兄弟文件）、**严格互斥的 `hunter_partitions`**（`wave1_hunter_a` / `wave1_hunter_b` / `wave2_escalation_pool`）、`matched_kernel_facts` 与 `pre_fix_calibration_snippets`。
+`extract_seed.py` v2.3 一次输出 `schema_version: "2.3"` JSON：含 `scope_hint`、`origin_archaeology`（`git blame` 同源提交与兄弟文件）、`guard_and_switch_signals`（新增守卫条件与 `case` 分支的跨文件外部引用）、**严格互斥的 `hunter_partitions`**（`wave1_hunter_a` / `wave1_hunter_b` / `wave2_escalation_pool`）、`matched_kernel_facts` 与 `pre_fix_calibration_snippets`。
 
 ### Turn 2 — Stage 1（改动原子拆分 + 治标/治本诊断）& 单波并行互斥猎杀
 直接依据 Stage 0 JSON（`diff` + `pre_fix_calibration_snippets` + `origin_archaeology`）提炼三层缺陷契约并前置完成 **Stage 1.5 治标/治本诊断**（判定 `root_cause` 还是 `symptom_guard`）。
@@ -81,3 +81,4 @@ python "<skill-dir>/scripts/report_to_sarif.py" --input report.md --format sarif
 - **多子 Agent 平台（优先）**：若平台支持为子 Agent 指定模型，推荐**快模型跑猎手（Wave 1/2）、强推理/异构模型跑 Stage 1（主控）与 Stage 3（质疑者）**——打破同源模型共享盲区，综合性价比最优。
 - **单 Agent 降级模式**：无子 Agent 时严格分阶段执行，先冻结 Wave 1/2 的 `SUSPECT` 列表并跑完 `verify_suspects.py`，再切换独立“辩护律师”视角逐条反证。
 - **可选增强**：有 `compile_commands.json` 时用 `clangd` 导航替代大范围文本 grep；定期跑 `scripts/verify_facts.py --repo "<repo>" --strict --check-symmetry` 预防内核事实漂移。
+- **团队共享知识与新仓迁移**：通过环境变量 `GAUSSDB_VH_DATA_DIR` 指向团队共享 `data/` 目录（免重装 Skill 即生效）；迁入公司内部 GaussDB 等新仓时，先跑 `python "<skill-dir>/scripts/bootstrap_domain.py" --repo "<new-repo>" --out-dir "<draft-dir>"` 自动体检复用旧知识、挖掘 Git 共变候选对称族与默认构建宏。

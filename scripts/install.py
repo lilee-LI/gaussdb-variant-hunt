@@ -60,6 +60,7 @@ def install_to(target_parent: Path, replace_legacy: bool = False) -> dict:
         ),
         "scripts/extract_seed.py": (SCRIPTS_SRC / "extract_seed.py", dst / "scripts" / "extract_seed.py"),
         "scripts/verify_suspects.py": (SCRIPTS_SRC / "verify_suspects.py", dst / "scripts" / "verify_suspects.py"),
+        "scripts/bootstrap_domain.py": (SCRIPTS_SRC / "bootstrap_domain.py", dst / "scripts" / "bootstrap_domain.py"),
         "data/symmetry-map.json": (DATA_SRC / "symmetry-map.json", dst / "data" / "symmetry-map.json"),
         "data/kernel-facts.md": (DATA_SRC / "kernel-facts.md", dst / "data" / "kernel-facts.md"),
     }

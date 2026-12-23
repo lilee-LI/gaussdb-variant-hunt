@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Standalone Stage 0 seed-context extractor for gaussdb-variant-hunt (v2.0).
+Standalone Stage 0 seed-context extractor for gaussdb-variant-hunt (v2.3).
 Zero third-party dependencies (Python 3 stdlib only). No external knowledge-base dependency.
 
-v2.0 adds:
-  - 0-Token Git Blame Origin Archaeology (`origin_archaeology`) to surface copy-paste siblings
-  - Strictly disjoint `hunter_partitions` (Wave 1 A / Wave 1 B / conditional Wave 2 pool)
-  - Two-Wave Funnel `scope_hint` (`wave1_hunters: 2`, `wave2_mode: "skip" | "conditional"`)
+v2.3 adds:
+  - `GAUSSDB_VH_DATA_DIR` environment override via `resolve_data_dir()`
+  - 0-Token `guard_and_switch_signals` (added guards & switch cases + external references)
+  - Retained v2.x: `origin_archaeology` (`git blame`), strictly disjoint `hunter_partitions`, `scope_hint`
 
 Supports exactly 3 input modes:
   1. --commit <sha>                   Post-fix git commit
@@ -28,6 +28,16 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
+
+
+def resolve_data_dir(cli_arg: str = "") -> Path:
+    """Resolve domain knowledge directory: --data-dir > GAUSSDB_VH_DATA_DIR > bundled data/."""
+    if cli_arg:
+        return Path(cli_arg).resolve()
+    env_dir = os.environ.get("GAUSSDB_VH_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return DEFAULT_DATA_DIR
 
 SRC_EXTS = (".c", ".cpp", ".cc", ".h", ".hpp", ".l", ".y")
 
@@ -1075,6 +1085,83 @@ def find_origin_archaeology(
     return origins
 
 
+GUARD_IF_RE = re.compile(r"\bif\s*\(\s*!?\s*([A-Za-z_][A-Za-z0-9_.>-]{3,})")
+SWITCH_CASE_RE = re.compile(r"\bcase\s+([A-Z][A-Z0-9_]{3,})\s*:")
+
+
+def extract_guard_and_switch_signals(
+    repo: str,
+    diff_text: str,
+    changed_files: list[str],
+    hunk_spans: list[dict],
+) -> dict:
+    """Extract added guard identifiers and switch case labels + external sibling references."""
+    changed_set = {f.replace("\\", "/").lstrip("./") for f in changed_files}
+    guards: list[str] = []
+    cases: list[str] = []
+
+    def _scan_line(code_line: str) -> None:
+        cleaned, _ = strip_comments_and_strings(code_line, False)
+        for gm in GUARD_IF_RE.finditer(cleaned):
+            expr = gm.group(1)
+            tok = re.split(r"[\.\->]+", expr)[-1]
+            if (
+                len(tok) >= 4
+                and tok not in CPP_STOPWORDS
+                and tok not in CONTROL_KEYWORDS
+                and not is_macro_noise(tok)
+                and tok not in guards
+            ):
+                guards.append(tok)
+        for cm in SWITCH_CASE_RE.finditer(cleaned):
+            sym = cm.group(1)
+            if sym not in cases and not is_macro_noise(sym):
+                cases.append(sym)
+
+    if diff_text:
+        for line in diff_text.splitlines():
+            if line.startswith("+") and not line.startswith("+++ "):
+                _scan_line(line[1:])
+    else:
+        for sp in hunk_spans[:3]:
+            fpath = Path(repo) / sp["file"]
+            if not fpath.is_file():
+                continue
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            lo = max(1, int(sp.get("start_line", 1)))
+            hi = min(len(lines), int(sp.get("end_line", lo)))
+            for ln in lines[lo - 1 : hi]:
+                _scan_line(ln)
+
+    ext_refs: list[dict] = []
+    for sym in (guards[:4] + cases[:4])[:6]:
+        try:
+            out = run_git(repo, ["grep", "-n", "-F", sym, "--", "src/"], timeout=15)
+        except Exception:
+            continue
+        hits: list[dict] = []
+        for line in out.splitlines():
+            parts = line.split(":", 2)
+            if len(parts) < 3:
+                continue
+            fpath, lno, text = parts[0].replace("\\", "/").lstrip("./"), parts[1], parts[2].strip()
+            if fpath not in changed_set and fpath.endswith(SRC_EXTS):
+                hits.append({"file": fpath, "line": int(lno) if lno.isdigit() else 0, "snippet": text[:100]})
+                if len(hits) >= 4:
+                    break
+        if hits:
+            ext_refs.append({"symbol": sym, "kind": "case" if sym in cases else "guard", "external_sites": hits})
+
+    return {
+        "added_guards": guards[:10],
+        "switch_cases": cases[:10],
+        "external_guard_references": ext_refs,
+    }
+
+
 def build_hunter_partitions(
     changed_files: list[str],
     same_file_siblings: list[dict],
@@ -1083,6 +1170,7 @@ def build_hunter_partitions(
     related_families: list[dict],
     cochange_files: list[dict],
     caller_cooccurrence: list[dict],
+    guard_signals: dict | None = None,
 ) -> dict:
     """Partition targets into strictly disjoint ownership sets for Wave 1 A, Wave 1 B, and conditional Wave 2."""
     def _norm(p: str) -> str:
@@ -1113,6 +1201,9 @@ def build_hunter_partitions(
     for call in caller_cooccurrence:
         for site in call.get("external_call_sites", []):
             _add_b(site.get("file", ""), "caller")
+    for ref in (guard_signals or {}).get("external_guard_references", []):
+        for site in ref.get("external_sites", []):
+            _add_b(site.get("file", ""), f"{ref.get('kind', 'guard')}:{ref.get('symbol', '')}")
     for fam in matched_families:
         for sp in fam.get("existing_sibling_paths", []):
             _add_b(sp, f"family:{fam['id']}")
@@ -1202,7 +1293,7 @@ def compute_scope_hint(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Extract standalone Stage 0 seed context (v2.0) for gaussdb-variant-hunt."
+        description="Extract standalone Stage 0 seed context (v2.3) for gaussdb-variant-hunt."
     )
     parser.add_argument("--repo", required=True, help="Path to target git repository")
     parser.add_argument("--commit", help="Git commit SHA of the bugfix (post-fix mode)")
@@ -1227,7 +1318,7 @@ def main() -> int:
         print("Error: specify exactly one of --commit, --diff, or --location", file=sys.stderr)
         return 2
 
-    data_dir = Path(args.data_dir).resolve() if args.data_dir else DEFAULT_DATA_DIR
+    data_dir = resolve_data_dir(args.data_dir)
     sym_map = load_symmetry_map(data_dir)
     all_facts = [] if args.no_facts else load_kernel_facts(data_dir)
 
@@ -1300,6 +1391,9 @@ def main() -> int:
     origin_archaeology = find_origin_archaeology(
         args.repo, mode, args.commit if mode == "commit" else None, hunk_spans, changed_files
     )
+    guard_signals = extract_guard_and_switch_signals(
+        args.repo, balanced_diff if mode in {"commit", "diff"} else "", changed_files, hunk_spans
+    )
     hunter_partitions = build_hunter_partitions(
         changed_files,
         same_file_siblings,
@@ -1308,6 +1402,7 @@ def main() -> int:
         related_families,
         cochange_files,
         caller_cooccurrence,
+        guard_signals=guard_signals,
     )
     scope_hint = compute_scope_hint(
         mode,
@@ -1320,7 +1415,7 @@ def main() -> int:
     )
 
     result = {
-        "schema_version": "2.0",
+        "schema_version": "2.3",
         "mode": mode,
         "repo": args.repo,
         "scope_hint": scope_hint,
@@ -1331,6 +1426,7 @@ def main() -> int:
         "anchors": anchors,
         "same_file_sibling_functions": same_file_siblings,
         "origin_archaeology": origin_archaeology,
+        "guard_and_switch_signals": guard_signals,
         "matched_symmetry_families": matched_families,
         "related_symmetry_families": related_families,
         "hunter_partitions": hunter_partitions,

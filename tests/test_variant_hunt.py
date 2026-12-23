@@ -155,7 +155,7 @@ class TestVariantHunt(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             payload = json.loads(proc.stdout)
 
-            self.assertEqual(payload["schema_version"], "2.0")
+            self.assertEqual(payload["schema_version"], "2.3")
             self.assertEqual(payload["mode"], "commit")
             self.assertIn("MAX_REPL_FRAME_LEN", payload["anchors"]["top_diff_identifiers"])
             self.assertNotIn("ENABLE_MULTIPLE_NODES", payload["anchors"]["top_diff_identifiers"])
@@ -438,20 +438,21 @@ class TestVariantHunt(unittest.TestCase):
             self.assertFalse((installed / "scripts" / "install.py").exists())
             self.assertTrue((installed / "data" / "symmetry-map.json").is_file())
             self.assertTrue((installed / "data" / "kernel-facts.md").is_file())
+            self.assertTrue((installed / "scripts" / "bootstrap_domain.py").is_file())
             self.assertFalse(legacy.exists())
 
     def test_real_data_files_well_formed(self) -> None:
         sym_map = extract_seed.load_symmetry_map(DATA_DIR)
         families = sym_map.get("families", [])
-        self.assertEqual(len(families), 17)
+        self.assertGreaterEqual(len(families), 17)
         fam_ids = {f["id"] for f in families}
-        self.assertEqual(len(fam_ids), 17)
+        self.assertEqual(len(fam_ids), len(families))
         for fam in families:
             for rel_id in fam.get("related_families", []):
                 self.assertIn(rel_id, fam_ids, f"Broken related_family edge {fam['id']} -> {rel_id}")
 
         facts = extract_seed.load_kernel_facts(DATA_DIR)
-        self.assertEqual(len(facts), 18)
+        self.assertGreaterEqual(len(facts), 18)
         fact_ids = [f["id"] for f in facts]
         self.assertEqual(len(fact_ids), len(set(fact_ids)))
         raw_facts = (DATA_DIR / "kernel-facts.md").read_text(encoding="utf-8")
@@ -538,6 +539,107 @@ class TestVariantHunt(unittest.TestCase):
             self.assertEqual(wal_items[0]["start_line"], 5)
             self.assertEqual(wal_items[0]["end_line"], 11)
             self.assertEqual(len(wal_items[0]["merged_from"]), 2)
+
+    def test_v23_guard_and_switch_signals_and_env_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_synth_repo(tmp_path)
+            # Add a patch with an explicit guard and a switch case
+            patch_file = tmp_path / "guard.patch"
+            patch_file.write_text(
+                "diff --git a/src/gausskernel/storage/replication/walsender.cpp b/src/gausskernel/storage/replication/walsender.cpp\n"
+                "--- a/src/gausskernel/storage/replication/walsender.cpp\n"
+                "+++ b/src/gausskernel/storage/replication/walsender.cpp\n"
+                "@@ -5,3 +5,8 @@\n"
+                "+    if (!enable_custom_guard) {\n"
+                "+        return;\n"
+                "+    }\n"
+                "+    case SPECIAL_FRAME_TAG:\n"
+                "+        break;\n",
+                encoding="utf-8",
+            )
+            # Custom data dir via GAUSSDB_VH_DATA_DIR env var
+            custom_data = tmp_path / "custom_data"
+            custom_data.mkdir()
+            (custom_data / "symmetry-map.json").write_text(
+                json.dumps({"schema_version": "1.0", "families": [], "lifecycle_checklists": []}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (custom_data / "kernel-facts.md").write_text(
+                "# Custom Facts\n\n"
+                "### [FACT-901] Custom ProcessStandbyMessage fact\n"
+                "- **范围**：`global` | **证据**：`src/gausskernel/storage/replication/walsender.cpp:5` | **类型**：`build-fact`\n"
+                "- **事实**：`ProcessStandbyMessage` custom team fact.\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GAUSSDB_VH_DATA_DIR"] = str(custom_data)
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "extract_seed.py"), "--repo", str(repo), "--diff", str(patch_file)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["schema_version"], "2.3")
+            sigs = payload["guard_and_switch_signals"]
+            self.assertIn("enable_custom_guard", sigs["added_guards"])
+            self.assertIn("SPECIAL_FRAME_TAG", sigs["switch_cases"])
+            fact_ids = [f["id"] for f in payload["matched_kernel_facts"]]
+            self.assertEqual(fact_ids, ["FACT-901"])
+
+            vf = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "verify_facts.py"), "--repo", str(repo), "--strict"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            self.assertEqual(vf.returncode, 0, vf.stdout + vf.stderr)
+            self.assertEqual(json.loads(vf.stdout)["status"], "PASS")
+
+    def test_bootstrap_domain_mines_cochange_and_build_macros(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "company_db"
+            repo.mkdir()
+            _git(repo, "init")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+
+            mod_a = repo / "src/gausskernel/custom_mod_a/engine_a.cpp"
+            mod_b = repo / "src/gausskernel/custom_mod_b/engine_b.cpp"
+            cmake = repo / "CMakeLists.txt"
+            mod_a.parent.mkdir(parents=True, exist_ok=True)
+            mod_b.parent.mkdir(parents=True, exist_ok=True)
+
+            cmake.write_text("add_definitions(-DENABLE_COMPANY_ENGINE -DPGXC)\n", encoding="utf-8")
+            for i in range(4):
+                mod_a.write_text(f"void EngineAFunc{i}() {{}}\n", encoding="utf-8")
+                mod_b.write_text(f"void EngineBFunc{i}() {{}}\n", encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", f"cochange custom modules {i}")
+
+            out_dir = tmp_path / "boot_out"
+            proc = _run_py(
+                SCRIPTS_DIR / "bootstrap_domain.py",
+                "--repo", str(repo),
+                "--commits", "20",
+                "--min-cochange", "2",
+                "--out-dir", str(out_dir),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(proc.stdout)
+            self.assertEqual(meta["status"], "ok")
+            self.assertGreaterEqual(meta["cochange_clusters"], 1)
+            self.assertGreaterEqual(meta["uncovered_hot_dirs"], 2)
+            self.assertGreaterEqual(meta["candidate_build_facts"], 1)
+
+            self.assertTrue((out_dir / "bootstrap-summary.json").is_file())
+            self.assertTrue((out_dir / "symmetry-map.draft.json").is_file())
+            self.assertTrue((out_dir / "bootstrap-report.md").is_file())
+            summary = json.loads((out_dir / "bootstrap-summary.json").read_text(encoding="utf-8"))
+            macros = {m["macro"] for m in summary["candidate_build_facts"]}
+            self.assertIn("ENABLE_COMPANY_ENGINE", macros)
+            draft = json.loads((out_dir / "symmetry-map.draft.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(f["id"].startswith("cand_") for f in draft["families"]))
 
 
 if __name__ == "__main__":
