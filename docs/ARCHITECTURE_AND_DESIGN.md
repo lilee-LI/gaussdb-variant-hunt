@@ -1,213 +1,275 @@
-# gaussdb-variant-hunt 架构设计与工程手册（v2.3）
+# gaussdb-variant-hunt 设计思路与使用说明（v2.3）
 
-> 本文档面向数据库内核工程师、代码审查与 AI 工程团队，系统说明 `gaussdb-variant-hunt` 的**设计哲学、架构与数据流、六大核心机制、真实 `openGauss-server` 演进复盘、跨 Agent 使用方式，以及迁入公司内部 GaussDB 的 3 步冷启动方案**。
+这是一套专门面向 **GaussDB / openGauss C++ 内核**的“举一反三”排查工具。你给它一个已知 Bug（修完的 commit、还没合入的 patch，或者刚定位到、还没动手修的代码位置），它会系统性地帮你检查：
+
+1. **这个补丁本身有没有漏洞、或者误伤正常功能？**
+2. **代码仓里其他地方还有没有犯同样的错误？**
+3. **哪些地方其实没问题、已经查过了？**
 
 ---
 
-## 1. 问题本质与设计哲学
+## 1. 为什么要做这套工具
 
-在 GaussDB / openGauss 这类数千个 C++ 源码文件、强宏条件编译、多存储引擎/多执行引擎并存的大型数据库内核中，修复一个 Bug 后做**“举一反三”（Variant Analysis / Sibling Bug Hunting）**通常面临两难：
+平时修完一个数据库内核 Bug，想要举一反三查全，常见有 3 种做法，但都有明显短板：
 
-| 方案 | 核心痛点 |
+| 常见做法 | 实际遇到的问题 |
 | :--- | :--- |
-| **传统 AST / 正则静态规则** | 很难表达跨函数/跨模块的语义不变量，误报率高；维护成本极高，且很难覆盖一次性复杂状态机问题。 |
-| **直接给 AI 一句简单 Prompt** | 无约束的大范围检索容易发散卡死（实测在 `22dca00f57` 上连试 3 次均跑满轮数、**0 输出**）；同一份万行 C++ 文件反复读取；缺少独立反证视角，易把有意设计或受宏保护的路径误报为 Bug；没有可审计覆盖账本。 |
+| **人工翻代码** | 依赖个人熟悉程度；openGauss 动辄几千个 C++ 文件、好几种存储和执行引擎，很容易漏掉平行实现。 |
+| **写静态扫描规则** | 只能抓固定语法，很难表达“先校验长度再分配内存”“多个阶段顺序一致”这类业务语义，误报多、维护累。 |
+| **直接一句话问 AI** | 容易满仓库瞎搜导致跑偏或超时（在 `openGauss-server` 真实提交 `22dca00f57` 上连试 3 次都跑满轮数、什么也没输出）；经常反复读同一个万行文件；还会把本来正常的设计或受宏保护的代码误报成 Bug。 |
 
-**`gaussdb-variant-hunt` 的第一性原理**：
+**这套工具的核心思路很简单，就三句话：**
 
-> **把“能确定性计算的情报与核验”全部下沉到 0-Token Python 标准库层；让 LLM 只专注做三件最擅长的事——语义契约抽象、分片深查取证、独立反证打假。**
-
-通俗地讲，它把单打独斗的 AI 改造成了一支分工明确的专案组：
-1. **情报整理员（Python 脚本，0 Token）**：先整理 diff、查 Git 老底、抽守卫/分支补集线索、切分互不重叠的文件工单；
-2. **总指挥（薄主控 AI）**：不亲自满仓瞎搜，负责拆解补丁改动原子、判断治标还是治本、一次性并行派发 2～3 路侦探；
-3. **侦探（并行互斥猎手）**：各看各的文件，带逐行证据提交怀疑证书和覆盖账本；
-4. **机器核验员 + 辩护律师（`verify_suspects.py` + 独立质疑者）**：先由脚本核验行号、合并封顶、预打包宏栈和调用方，再由独立质疑者从 7 个维度拼命推翻怀疑项，把误报拦在人眼之前。
+1. **能用脚本算出来的线索，先用 Python 脚本算好（不花 AI 费用、不靠猜）。**
+2. **把要查的文件拆成互不重叠的 2～3 份，让几个 AI 任务同时分头去查（查得全、不重复干活、不会瞎转）。**
+3. **交出来的可疑问题，先用脚本核对行号，再让一个独立的 AI 专门挑刺打假（把误报拦在你看之前）。**
 
 ---
 
-## 2. 总体架构与执行流水线
+## 2. 整体执行流程图
 
-### 2.1 三层解耦架构
-
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│  Layer 3：LLM 推理与角色隔离编排层（skill/）                                │
-│  SKILL.md（4 轮薄主控）                                                     │
-│  references/hunt-and-skeptic.md（契约 / 猎杀 / 7 维反证）                   │
-│  references/report-template.md（中文报告 + 覆盖账本 + 防复发建议）           │
-├────────────────────────────────────────────────────────────────────────────┤
-│  Layer 2：0-Token 确定性引擎与机械核验层（scripts/，纯 Python 3 标准库）     │
-│  extract_seed.py      Stage 0 提取 / 同源考古 / 守卫信号 / 互斥分片          │
-│  verify_suspects.py   行号验真 / 相邻合并 / 均衡封顶 / #ifdef 宏栈预打包      │
-│  bootstrap_domain.py  新仓冷启动：旧知识体检 / Git 共变聚类 / 构建宏抽取      │
-│  verify_facts.py      内核事实与对称族路径漂移体检                           │
-│  verify_sql_repro.py  可选 Stage 3b SQL/ASan 沙箱动态复现（P1 → P0）        │
-│  report_to_sarif.py   中英文报告 → SARIF 2.1.0 / CI JSON                    │
-│  install.py           一键打包并 SHA-256 校验安装到任意 Agent                │
-├────────────────────────────────────────────────────────────────────────────┤
-│  Layer 1：自包含内核领域知识底座（data/，支持 GAUSSDB_VH_DATA_DIR 外挂）      │
-│  symmetry-map.json    17 个架构对称族 + 1-hop 跨模块关联边                   │
-│  kernel-facts.md      18 条源码证据锚定的内核事实与误报基线（FACT-001..018）  │
-└────────────────────────────────────────────────────────────────────────────┘
-```
-
-**完全独立设计**：不依赖任何外部错误知识库，不依赖第三方 Python 包（仅需 Python 3.9+ 与 `git`）。既可打包进任意 Agent 的 skills 目录独立运行，也可通过环境变量 `GAUSSDB_VH_DATA_DIR` 指向公司共享知识仓免重装动态更新。
-
-### 2.2 运行时 4 轮、2 串行等待屏障流水线
+### 2.1 四阶段主流程
 
 ```mermaid
 flowchart TD
-    IN["用户输入（3 选 1）：--commit / --diff / --location"] --> T1["Turn 1 · Stage 0：extract_seed.py（0 Token）"]
-    T1 --> S0["统一 JSON：diff 裁剪 / 修复前片段 / git blame 考古 / 守卫与 case 信号 / 互斥分片 / FACT 基线"]
-    S0 --> T2["Turn 2 · Stage 1 + 1.5：拆分改动原子 I1..Ik & 治标/治本诊断"]
-    T2 --> HA["Hunter A（Axis 0 + A）：补丁旁路/回归 + 同文件兄弟"]
-    T2 --> HB["Hunter B（Axis B + C）：同源考古 + 守卫补集 + 直接对称族"]
-    T2 --> HC["Hunter C（条件同批并发，Axis D）：symptom_guard 坏状态 / 跨模块"]
-    HA --> T3["Turn 3 · verify_suspects.py（0 Token，<1s）：验真 / 合并 / 封顶 / #ifdef 宏栈"]
-    HB --> T3
-    HC --> T3
-    T3 --> SK["Stage 3a 独立质疑者：7 维反证 + 同族批量裁决"]
-    SK --> DYN["可选 Stage 3b：verify_sql_repro.py（P1 → P0）"]
-    DYN --> T4["Turn 4 · Stage 4：中文报告 + 覆盖账本 + SARIF 2.1.0"]
+    IN["输入（三选一）：commit 提交 / patch 文件 / 未修复代码位置"]
+
+    subgraph S1["阶段 1：脚本准备线索（extract_seed.py，不调用 AI）"]
+        A1["读取 diff 和修改前后的代码片段"]
+        A2["查 Git 历史：找出当年引入这段代码的提交及相关文件"]
+        A3["查代码引用：找出补丁新增的判断条件、case 分支和其他调用方"]
+        A4["对照 data/：匹配相关模块清单和已知常见误报说明"]
+        A5["把待查文件拆成互不重叠的 2 到 3 份工单"]
+        A1 --> A5
+        A2 --> A5
+        A3 --> A5
+        A4 --> A5
+    end
+
+    subgraph S2["阶段 2：拆清问题并分头并行排查（主控 + 2 到 3 个排查任务）"]
+        B0["主控把补丁的每一处修改单独列成检查项（避免漏掉一半）"]
+        B1["主控先判断：这次补丁是治本，还是只在几个入口加了判断"]
+        HA["排查任务 A：只查被改文件、补丁自身漏洞和同文件其他函数"]
+        HB["排查任务 B：只查 Git 关联文件、新增判断的外部引用和同类模块"]
+        HC["排查任务 C（必要时同时出发）：查跨模块的其他调用方"]
+        B0 --> B1
+        B1 --> HA
+        B1 --> HB
+        B1 --> HC
+    end
+
+    subgraph S3["阶段 3：核对行号并独立打假（verify_suspects.py + 复核任务）"]
+        C1["合并去重所有可疑问题（每条只取 1 个核心位置）"]
+        C2["脚本核对：检查文件和行号是否存在、合并相邻行、限制打包数量"]
+        C3["脚本顺手截取前后代码、外层 #ifdef 宏开关和调用点"]
+        C4["独立复核任务从 7 个角度专门挑刺，尽量推翻可疑结论"]
+        C5["可选：如果有测试数据库，用 SQL 实际跑一遍复现"]
+        C1 --> C2 --> C3 --> C4 --> C5
+    end
+
+    subgraph S4["阶段 4：输出报告"]
+        D1["输出中文报告：确认的同类 Bug / 顺带发现 / 已排查清单 / 根治建议"]
+        D2["可选：导出 SARIF 2.1.0 或 JSON 接入 CI"]
+        D1 --> D2
+    end
+
+    IN --> S1
+    A5 --> B0
+    HA --> C1
+    HB --> C1
+    HC --> C1
+    C5 --> D1
 ```
 
----
+### 2.2 每个阶段分别做什么
 
-## 3. 六大核心机制深解
+- **阶段 1（脚本准备线索）**：运行 `scripts/extract_seed.py`，一次性把改了什么、改之前长什么样、历史相关文件、新增的 `if` / `case` 线索、模块清单和常见误报说明整理成一份 JSON，同时把待查文件不重样地切分成 2～3 份。
+- **阶段 2（拆清问题并分头排查）**：主控 AI 不自己满仓库搜代码，只负责把补丁里的每一处修改都列成检查项、判断这次是不是临时打补丁，然后**同时**把 2～3 个排查任务派出去。每个任务只看自己分到的文件，查完必须写出具体 `file:line` 和触发条件，没问题的也记进表格。
+- **阶段 3（核对行号并独立打假）**：先把所有可疑问题汇总去重，用 `scripts/verify_suspects.py` 检查有没有写错文件名或超出文件行号，并提前把代码片段和外层 `#ifdef` 宏条件截出来。然后交给一个独立的 AI 任务专门挑刺（查上游有没有提前拦截、有没有加锁、类型范围够不够、是不是本来就这么设计的）。确认在本次问题范围内的留下来，顺带发现的其他问题单独归类。
+- **阶段 4（输出报告）**：按 `skill/references/report-template.md` 输出中文报告，附上完整的“已排查清单”，方便人工复审；需要接 CI 时，用 `scripts/report_to_sarif.py` 转成 SARIF 2.1.0。
 
-### 3.1 Stage 0 确定性情报引擎（`scripts/extract_seed.py` v2.3）
-- **三模式同构输入**：`--commit <sha>`（修后提交）、`--diff <patch>`（待合入 MR diff）、`--location <rel:start-end>`（尚未写补丁的修前根因定位，支持 `--func` 自动定位函数体、`--symbol`、`--rca`），输出完全同构的 `schema_version: "2.3"` JSON。
-- **抗噪与平衡裁剪**：剥离 C/C++ 注释与字符串字面量，过滤 `ENABLE_*` / `USE_*` / `ERRCODE_*` 等构建宏噪音；多文件 commit 按 C/C++ 权重做平衡行预算裁剪（默认 360 行），确保没有小文件被吞掉；极小 1 行 diff 自动回退提取函数体上下文符号（`fallback_body_identifiers`）。
-- **0-Token Git Blame 同源考古（`origin_archaeology`）**：对种子代码行（±5 行窗口）运行 `git blame` 找到最初引入该逻辑的历史提交（过滤 >40 文件的初始化巨型提交，支持 `--root`），把当年**同一个 PR 顺手改过的兄弟文件**直接喂给 Hunter B，精准命中 copy-paste 兄弟 Bug。实测在 `6c62a1b7db` 中 0 Token 直接挖出 `2b390af1f9`（`"do not create undo meta file in shared storage"` → `initdb.cpp`、`ss_initdb.cpp`）。
-- **0-Token 守卫与分支信号（`guard_and_switch_signals`）**：自动从新增代码抽取守卫变量（如 `if (!enable_ustore)`）与枚举 `case`（如 `case UUIDOID:`），并反查仓外引用文件，直接驱动“缺失守卫/漏分支补集检索”。
-- **严格互斥任务分片（`hunter_partitions`）**：保证 `wave1_hunter_a`、`wave1_hunter_b` 与 `wave2_escalation_pool` 两两交集为空（`A ∩ B ∩ C = ∅`），从机制上消灭多猎手重复阅读同一万行 `.cpp` 文件。
+### 2.3 用一个真实案例走一遍（`22dca00f57`）
 
-### 3.2 Stage 1 改动原子拆分（`I1..Ik`）与 Stage 1.5 治标/治本诊断
-- **防止抽象“过窄”或“过宽”**：先写出具体触发条件 `C1..Cn`、排除边界 `E1..En`、旁路假设 `B1..Bn`，并用 `pre_fix_calibration_snippets` 反向校准确认能精准命中修复前缺陷行。
-- **改动原子拆分（`I1..Ik`）**：实测发现，当一个补丁同时改了两件事（如 `22dca00f57` 既改 `memcpy_s` 长度 `len+1 → len`，又改 `palloc → palloc0`）时，如果合并成单一不变量很容易漏掉一半语义。`v2.2+` 强制将每个实质改动拆成独立子不变量 `I1..Ik`，猎手必须逐条验证（含 `len == 0` 跳过拷贝及 `VarBuf::Reset` 复用脏内存路径）才能标 `CLEARED`。
-- **治标 vs 治本诊断（`fix_nature`）**：强制在扩散前判断原补丁属于：
-  - `root_cause`（治本）：直接消除了坏状态源头，常规 2 路并行猎手即可；
-  - `symptom_guard`（治标 / 打地鼠）：只是在若干入口加了 `if (!enabled) return;`，真正根因状态（如 `zids[]=0`、`uZones==NULL`）仍在内存中流转——自动在 Turn 2 **同批并行**拉起第 3 路 `Hunter C` 定向穷举坏状态消费者，并在报告中给出根治重构建议。
+```mermaid
+flowchart LR
+    C0["输入：commit 22dca00f57（vectorbatch.cpp 改了 3 行）"]
+    C1["阶段 1：脚本提取修复前代码、同文件兄弟函数和相关调用方"]
+    C2["阶段 2：拆出 2 条检查项：1) 拷贝不能多读 1 字节；2) 结尾字节必须清零"]
+    C3["排查发现：AddCStringVar 在空串时跳过拷贝，复用内存导致结尾没清零"]
+    C4["阶段 3：脚本核对 vectorbatch.cpp:980-1006 有效；复核确认确实未清零且会复用"]
+    C5["阶段 4：输出报告（1 条确认问题 + 18 行已查清单 + SARIF 文件）"]
 
-### 3.3 Stage 2 单波并行互斥猎杀（2 串行屏障）
-- **为什么不是串行两波？**：`v2.0` 曾设计“Wave 1 → 信号触发 Wave 2 → 质疑者”共 3 道串行等待屏障；实测发现多出的一道串行等待会在慢速模型接口上额外增加 3～5 分钟耗时。`v2.1+` 改为在 Turn 2 根据 `fix_nature` 与跨模块边界前置决定同批并行 2 路或 3 路，**仅保留 2 道串行等待屏障**，零额外关键路径延迟。
-- **5 轴全面覆盖**：
-  - **Axis 0**（补丁旁路、多阶段 Pass 顺序、检查面 vs 执行面错位、异常/清理/`upgrade_sql` vs `initdb` ACL、过度限制回归）；
-  - **Axis A**（同文件兄弟函数与同对象全生命周期）；
-  - **Axis B**（同源考古、对称族与历史共变）；
-  - **Axis C**（核心符号调用图与**缺失守卫/漏分支补集**）；
-  - **Axis D**（1-hop 关联对称族与跨模块坏状态消费者）。
-- **半形式化证明证书**：每条 `SUSPECT` 必须带逐行执行链、`C1..Cn` 映射、`E1..En` 核对、具体触发场景和编译宏/运行门限；所有检查目标（包括 `CLEARED` / `ABSTAIN`）全量记入覆盖账本。
+    C0 --> C1 --> C2 --> C3 --> C4 --> C5
+```
 
-### 3.4 Turn 3 0-Token 机械核验打包（`scripts/verify_suspects.py` v2.2）
-在质疑者启动前执行一次，`<1s` 完成 5 件事：
-1. 核验文件存在性与行号界限，当场剔除幻觉（实测在 `6c62a1b7db` 中抓出大模型编造的 `knl_undolauncher.cpp:200-340`，实际文件仅 336 行）；
-2. 自动合并同文件相邻 15 行内的重复区间（`--merge-gap 15`）；
-3. 按文件轮询均衡封顶（`--max-items 12`），防止 30～40 处辅助行号撑爆质疑者上下文；
-4. 自动向上解析所属 C/C++ 函数签名与生效中的 `#ifdef / #ifndef / #if / #else / #elif` 预处理器宏栈；
-5. 自动附带最多 4 处外部调用点与紧凑行号代码窗。
+### 2.4 仓库文件一览
 
-### 3.5 Stage 3 独立质疑者 7 维反证 & 可选动态沙箱实证
-- **只审 `SUSPECT`，绝不重读 `CLEARED`**；直接消费 `verify_suspects.py` 预打包代码窗，共享公共 callee 结论，**同族批量反证**。
-- **7 维攻破清单**：行号/宏栈准确性、调用链与上游可达门限、锁与并发阶段、内存/资源归属、类型宽度与值域边界、编译宏与部署形态（对照 `data/kernel-facts.md`）、有意设计权衡。
-- **严格契约分流**：
-  - `P0`（沙箱实证）/ `P1`（高置信 Release）/ `P2`（窄条件或 Debug）且在契约内 → **Section 2**；
-  - 顺带发现但违反其他不变量的真实缺陷（`INCIDENTAL`） → 严格隔离至 **Section 3**，保证 Section 2 零污染；
-  - 误报拦截（`REFUTED`）记入覆盖账本，并在 Section 5 提议新的 `FACT` 候选。
-- **可选 Stage 3b**：配置 `GAUSS_SANDBOX_HOST/PORT/DB/USER` 时调用 `verify_sql_repro.py` 执行最小 SQL 复现，将静态 `P1` 升级为 `0%` 误报的 `P0`。
-
-### 3.6 Stage 4 报告与 CI 交付
-- 按 `skill/references/report-template.md` 输出中文报告（含治标/治本诊断、覆盖账本、建议沉淀的新内核事实、**防复发架构建议**）；
-- `scripts/report_to_sarif.py` 支持中英文报告自动解析为标准 **SARIF 2.1.0** 或 CI JSON。
+| 文件 | 一句话说明 |
+| :--- | :--- |
+| `skill/SKILL.md` | 总流程说明：规定 4 步怎么跑、怎么分工、怎么兼容不同 AI 工具 |
+| `skill/references/hunt-and-skeptic.md` | 排查与复核规则：怎么拆检查项、查哪些方向、复核时从哪 7 个角度挑刺 |
+| `skill/references/report-template.md` | 中文报告模板（含已排查清单和防复发建议） |
+| `scripts/extract_seed.py` | 阶段 1 脚本：读取 commit / diff / 代码位置，整理线索并拆分任务 |
+| `scripts/verify_suspects.py` | 阶段 3 脚本：核对文件名和行号、合并相邻行、截取代码和 `#ifdef` 宏 |
+| `scripts/bootstrap_domain.py` | 新仓冷启动脚本：检查旧数据是否能用、从 Git 历史找关联目录和构建宏 |
+| `scripts/verify_facts.py` | 体检脚本：检查 `data/` 里的文件、行号、关键函数名有没有随代码改动过期 |
+| `scripts/verify_sql_repro.py` | 可选脚本：连到测试数据库跑 SQL，实际验证问题能不能复现 |
+| `scripts/report_to_sarif.py` | 导出脚本：把中文或英文报告转成 SARIF 2.1.0 或 JSON |
+| `scripts/install.py` | 安装脚本：打包并校验文件后安装到 Claude Code 或其他 AI 工具 |
+| `data/symmetry-map.json` | 17 组常见同类模块清单（比如行存、列存、向量化、物理/逻辑复制） |
+| `data/kernel-facts.md` | 18 条已知内核事实和常见误报说明（每条都带源码行号） |
+| `tests/test_variant_hunt.py` | 14 项单元测试（纯 Python 标准库，不依赖外部仓库） |
 
 ---
 
-## 4. 演进历程与真实 `openGauss-server` 实测复盘
+## 3. 核心设计思路（结合真实 openGauss 案例）
 
-我们在 `openGauss-server` 的两个全新未见 bugfix commit（`22dca00f57` 与 `6c62a1b7db`）上使用 Claude Code（后端 `deepseek-v4.1-flash[1m]`）做了多轮严格对照实测，并逐条亲读源码验证真伪：
+下面 5 个设计点，都是从真实排查踩坑里总结出来的，不是拍脑袋堆概念：
 
-| 版本 | 核心演进动机与改动 | 实测关键变化 |
-| :--- | :--- | :--- |
-| **简单 Prompt（对照基线）** | 无 Skill 指导的自然语言排查 | `22dca00f57` **0/3 全发散失败**（跑满 31–51 轮、\$2.50–\$4.75、0 输出）；`6c62a1b7db` 无约束 0/2 失败，加“20 轮收敛”约束后 436s / \$2.54 完赛。 |
-| **v1.0** | 独立拆分仓库，剥离外部知识库，中文化高密度协议 | 暴露缺少薄主控硬节奏：主控自查 60 次或猎手跑到 85–118 次工具调用超时。 |
-| **v1.1** | 收紧 4 轮薄主控硬节奏与猎手/质疑者软预算 | `22dca00f57` 稳定完赛（**812.5s / \$6.84 / 15 轮 / 98 子调用**），稳抓 `AddCStringVar` (P1) 与 `UUIDOID` (`INCIDENTAL`)，0 误报；`6c62a1b7db` 猎手共 177 次调用。 |
-| **v2.0** | 新增 `git blame` 同源考古、严格互斥分片、Stage 1.5 治标/治本、`verify_suspects.py` 与两波漏斗 | 子 Agent 调用骤降 **37%–67%**（`6c62a1b7db`: `177 → 59`），新抓 `2b390af1f9` 考古、`gs_undo_dump_xid`；但串行 Wave 2 增加 3–5 min 关键路径延迟。 |
-| **v2.1** | 取消串行 Wave 2，改为 Turn 2 同批并行 2/3 路互斥猎杀（2 串行屏障） | `22dca00f57` 耗时降至 **566.8s (-30%)**、费用降至 **\$3.19 (-53%)**；`6c62a1b7db` 猎手仅 **46 次调用 (-74%)**，机械核验 `39/40 OK` 实锤抓出 1 处越界行号幻觉；但暴露“合并契约漏 `AddCStringVar`”和“40 处位点拖慢质疑者”。 |
-| **v2.2** | 强制拆分 diff 改动原子 `I1..Ik` + `verify_suspects.py` 同文件合并与 `--max-items 12` 封顶 + 同族批量反证 | `22dca00f57` 仅 **478.6s (-41%) / 9 轮 (-40%) / \$3.60 (-47%)** 完赛，重新稳抓 `AddCStringVar`（0 误报，SARIF 1 finding / 18 账本行）；`6c62a1b7db` 质疑者调用从 **33 → 12 (-64%)**，新抓 `ReadUndoMetaInfoFromMemory:1720`。 |
-| **v2.3（当前）** | 新增 `bootstrap_domain.py` 冷启动脚本、`guard_and_switch_signals` 补集信号、`GAUSSDB_VH_DATA_DIR` 共享知识目录、单测解除硬编码总数限制、完整架构文档 | 解决公司内部 GaussDB 迁移冷启动与多人共享知识维护痛点，补强缺失守卫/漏分支补集检索能力。 |
+### 3.1 为什么先跑 Python 脚本整理线索？
+直接让 AI 自己去几千个文件里 `grep`，既慢又容易漏，还会被注释和宏名干扰。`extract_seed.py` 会先去掉注释和字符串、过滤掉 `ENABLE_*` 这类常见宏噪音，再做好几件事：
+- 用 `git blame` 看当年是谁、在哪个提交里写了这几行代码，把**那个提交顺手改过的其他文件**一起找出来。例如在 `6c62a1b7db` 中，脚本直接找到了历史提交 `2b390af1f9`（“共享存储不创建 undo meta 文件”），把 `initdb.cpp` 和 `ss_initdb.cpp` 也纳入了排查视野。
+- 如果补丁加了 `if (!enable_ustore)` 或 `case UUIDOID:`，脚本会直接找出其他文件里用到同一个变量或枚举的地方，方便排查任务顺藤摸瓜。
+- 就算没有任何预置的 `data/` 知识，以上这些逻辑也能靠目标仓库自己的 Git 历史和源码正常运转。
+
+### 3.2 为什么把文件拆开、一次性同时派出去查？
+早期版本曾让 3 个任务各查各的方向，结果大家都去反复读同一个万行 `.cpp` 文件，浪费了不少时间和费用；后来试过“先派 2 个，发现线索后再派第 3 个”，虽然调用次数大幅下降，但多等一轮串行任务会让慢接口多花 3～5 分钟。
+
+所以现在改成：
+- `extract_seed.py` 先把待查文件列表切分好，确保不同任务之间**没有重叠文件**；
+- 在阶段 2 开头就决定同时派 **2 个**（局部问题）还是 **3 个**（跨模块或临时补丁）任务一起跑，**只等一轮**。
+
+### 3.3 怎么防止“只查了一半改动”？
+在真实提交 `22dca00f57` 里，补丁同时改了两件事：
+1. 把 `memcpy_s` 的拷贝长度从 `len + 1` 改成 `len`（避免多读源缓冲 1 字节）；
+2. 把 `palloc` 改成 `palloc0`（保证结尾字节是 `0`）。
+
+在一次测试中，AI 把这两件事笼统概括成“别多读 1 字节”，结果检查到同文件的 `AddCStringVar` 时觉得“没多读”就放过了——漏掉了它在空串 `len == 0` 时跳过拷贝、导致复用内存的结尾字节不是 `0` 的真问题。
+
+加上**“补丁里每一处实质修改都要单独列成一条检查项”**的规则后，下一次测试立刻重新抓回了 `AddCStringVar`。
+
+### 3.4 怎么发现“只堵了几个入口，其他地方还漏着”的补丁？
+在真实提交 `6c62a1b7db` 中，原补丁在 5 个 undo 函数开头加了 `if (!g_instance.attr.attr_storage.enable_ustore) return;`，却没有修真正的根源（`enable_ustore=off` 时线程上下文没初始化，导致 `zids[]` 默认是 `0`，而 `0` 又恰好被当成合法 zone ID）。
+
+如果只顺着补丁加的几行看，很容易以为修完了。所以流程要求在阶段 2 开头先判断一句：**这个补丁是把根源修掉了，还是只在几个入口加了拦截？** 一旦判定是后者，就会多派 1 个任务专门去找其他还在直接访问 `uZones[...]` 或未加判断的入口——实测直接找出了：
+- 补丁自己引入的新空指针崩溃：`InitUndoCxtUzones()` 提前返回导致 `uZones == NULL`，而 `GetUndoZone()` 仍直接访问 `uZones[zid]`；
+- 漏加判断的其他入口：`ReleaseSlotBuffer()`、`gs_undo_translot_dump_slot`、`gs_undo_dump_xid`、`ReadUndoMetaInfoFromMemory:1720`。
+
+### 3.5 怎么把误报压到最低？
+主要靠 3 道关：
+1. **先用脚本核对行号**：在 `6c62a1b7db` 实测中，`verify_suspects.py` 当场抓出 AI 报的 `knl_undolauncher.cpp:200-340` 超出了文件总行数（实际只有 336 行），避免拿假行号往下分析。同时脚本会自动合并同一文件里挨得很近的位置、限制打包总数（默认最多 12 处），避免复核任务因为材料太多而超时。
+2. **独立复核角色专门挑刺**：必须从 7 个角度检查——行号和 `#ifdef` 宏是否正确、上游有没有提前拦截、有没有加锁或处于单线程阶段、内存和资源是不是一起释放、整数位宽会不会溢出、编译开关和默认参数是什么、是不是数据库本来就这么设计的。
+3. **顺带发现的其他问题分开写**：查的过程中偶尔会撞见其他不相关的真 Bug（比如查 `22dca00f57` 时顺带发现 `vechashtable.cpp` 漏了 `UUIDOID` 分支），这类问题会放到报告第 3 节单独记录，不混进第 2 节的同类问题清单里。
 
 ---
 
-## 5. 快速使用与跨 Agent 迁移
+## 4. 真实 `openGauss-server` 实测对比
 
-### 5.1 安装到任意 Agent
-本 Skill 采用通用 `SKILL.md` + `references/` + `scripts/` + `data/` 自包含形态：
+以下数据均在 `openGauss-server` 两个此前未见过的真实修复提交上，使用 Claude Code（后端模型 `deepseek-v4.1-flash[1m]`）实跑获得，且报出的代码位置均已人工对照源码核实：
+
+### `22dca00f57`（`vectorbatch.cpp` 堆越界读修复）
+
+| 对比项 | 直接一句 Prompt（试 3 次） | 初版 Skill（v1.1） | 优化版 Skill（v2.2） |
+| :--- | :---: | :---: | :---: |
+| **是否顺利出报告** | 0/3（全部跑满轮数无输出） | 成功 | **成功** |
+| **主控轮数** | 31 / 51 / 36 | 15 | **9（少 40%）** |
+| **端到端耗时** | 336–457 秒（无结果） | 812.5 秒 | **478.6 秒（快 41%）** |
+| **花费 (USD)** | \$2.50–\$4.75（浪费） | \$6.84 | **\$3.60（省 47%）** |
+| **是否抓到真实问题** | 无输出 | 抓到 `AddCStringVar`（+ 顺带发现 `UUIDOID`） | **稳抓 `AddCStringVar`，0 误报** |
+| **可导出的 CI 报告** | 无 | SARIF 2.1.0（36 条已查记录） | **SARIF 2.1.0（18 条已查记录）** |
+
+### `6c62a1b7db`（`ustore` 关闭时的内存问题修复）
+
+| 对比项 | 无约束简单 Prompt（试 2 次） | 提醒“20 轮内结束”的简单 Prompt | 初版 Skill（v1.1） | 优化版 Skill（v2.2） |
+| :--- | :---: | :---: | :---: | :---: |
+| **是否顺利出报告** | 0/2（跑满轮数无输出） | 成功（436 秒 / \$2.54） | 962 秒超时 | 901 秒（停在复核收尾） |
+| **排查调用次数** | 单人 98–113 次 | 单人约 98 次 | 177 次 | **88 次（少一半）** |
+| **复核调用次数** | 无复核 | 无复核 | 30 次 | **12 次（少 60%）** |
+| **抓到的关键问题** | 无输出 | `GetUndoZone`、`ReleaseSlotBuffer`、`dump_slot` | 另加 `RecoveryUndoSystemMeta` 建盘回归 | 0 行号幻觉；另查出 `ReadUndoMetaInfoFromMemory:1720` 等未判断入口 |
+
+> **实测小结**：
+> - 直接一句简单 Prompt 最大的问题是**不稳定**（经常查着查着跑偏卡死、什么结果都没有）。
+> - `v2.2` 在 `22dca00f57` 上比初版 **快了 41%、便宜了 47%**，同时完整抓到了真实同类问题且零误报。
+> - 在 `6c62a1b7db` 这种改动涉及范围广、加上后端接口单轮响应较慢的情况下，15 分钟超时刚好卡在最后收尾；日常交互使用或换成更快的模型即可完整跑完。
+
+---
+
+## 5. 怎么用 & 怎么装到其他 AI 工具
+
+### 5.1 安装
+本工具只依赖 **Python 3.9+** 和 **git**，不需要装任何第三方 Python 包。
+
 ```bash
-# 默认安装到 ~/.claude/skills 与 ~/.gemini/config/skills
+# 默认安装到 Claude Code（~/.claude/skills）和 Antigravity（~/.gemini/config/skills）
 python scripts/install.py
 
-# 迁移到任意其他 Agent（Codex / Cursor / Cline / 自定义 Agent）
+# 装到其他支持 skills 的 AI 工具（如 Codex / Cursor / Cline）
 python scripts/install.py --target /path/to/agent/skills
 ```
-- **支持子 Agent 的平台**：自动跑满“并行互斥猎手 → 独立质疑者”双屏障流程；若平台支持分模型，推荐**快模型当猎手、强推理/异构模型当 Stage 1 主控与 Stage 3 质疑者**。
-- **不支持子 Agent 的单会话工具**：自动降级为单 Agent 分阶段（先冻结 `SUSPECT` 列表并跑完 `verify_suspects.py`，再切换独立辩护律师视角逐条反证）。
 
-### 5.2 三种排查入口
+- 如果 AI 工具**支持多子任务并行**：会按上面的 4 阶段并行跑。如果平台允许给不同任务选不同模型，建议排查任务用快一点的模型，定检查项和复核打假用推理能力更强的模型。
+- 如果 AI 工具**只有单个对话窗口**：会自动改成顺序执行——先查完并列出所有可疑位置、跑一遍 `verify_suspects.py`，再切换成专门挑刺的视角逐条复核。
+
+### 5.2 三种排查用法（脚本会由 Skill 自动调用，也可单独跑）
+
 ```bash
-# 1. 修后 commit
+# 1. 查一个已修复的 commit
 python scripts/extract_seed.py --repo /path/to/repo --commit <sha>
 
-# 2. 待合入 MR diff
+# 2. 查一份还没合入的 patch / MR diff
 python scripts/extract_seed.py --repo /path/to/repo --diff patch.diff
 
-# 3. 修前未修复根因定位（可重复传多个 --location）
+# 3. 刚定位到根因、还没写补丁，提前看看周围还有哪些地方要一起改
 python scripts/extract_seed.py --repo /path/to/repo \
-  --location src/.../foo.cpp:120-150 --func MyFunc --rca "根因说明"
+  --location src/.../foo.cpp:120-150 --func MyFunc --rca "这里缺少长度校验"
 ```
 
-### 5.3 机械核验、动态复现与 CI 导出
+### 5.3 其他常用命令
+
 ```bash
-# 0-Token 机械核验与宏栈预打包
+# 核对可疑位置并打包前后代码、#ifdef 宏和调用方
 python scripts/verify_suspects.py --repo /path/to/repo --loc path/a.cpp:100-120 --loc path/b.cpp:45
 
-# 可选 Stage 3b 沙箱验证（需设置 GAUSS_SANDBOX_HOST/PORT/DB/USER）
+# 可选：连接测试数据库实际跑 SQL 验证（需提前设置 GAUSS_SANDBOX_HOST/PORT/DB/USER）
 python scripts/verify_sql_repro.py --sql repro.sql --expect-mode crash
 
-# 中英文报告导出 SARIF 2.1.0 或 JSON
+# 把报告导出成 SARIF 2.1.0 或 JSON，方便接入代码检查平台
 python scripts/report_to_sarif.py --input report.md --format sarif --out findings.sarif
 ```
 
 ---
 
-## 6. 迁入公司内部 GaussDB / 新代码仓的 3 步冷启动方案
+## 6. 怎么迁到公司内部 GaussDB
 
-无需预先手工整理半个月知识库——即使不改任何 `data/` 文件，Git 考古、共变、调用图、宏栈核验等 >60% 核心能力也能开箱即用。推荐按以下节奏冷启动：
+不用提前手工整理半个月知识库。哪怕什么都不改，直接拿现有工具对着公司仓就能跑起来（因为 Git 历史、调用关系和宏检查都是现场算的）。如果要把公司独有模块和常见误报也补齐，按下面 3 步做就行：
 
-### Day 1（几分钟自动出初稿 + 半小时审阅）
-运行新增的冷启动脚本：
+### 第 1 步（第 1 天）：跑冷启动脚本生成初稿
+
 ```bash
 python scripts/bootstrap_domain.py \
   --repo /path/to/internal-gaussdb \
   --commits 2000 --min-cochange 3 \
   --out-dir /path/to/company-vh-data
 ```
-它会一次性产出：
-- `bootstrap-summary.json`：现有 `FACT` 可直接复用清单 vs 漂移清单、未覆盖活跃目录、共变聚类、构建宏候选；
-- `symmetry-map.draft.json`：保留现存旧族 + 合并自动挖掘出的公司独有共变候选族（交模块 SE 花 10 分钟过一眼即可转正为 `symmetry-map.json`）；
-- `bootstrap-report.md`：中文待办清单（包含带精确 `file:line` 的 `ENABLE_*` / `USE_*` / `PGXC` / `EXEC_BACKEND` 构建宏候选，挑最易误判的 5～10 条写入 `kernel-facts.md`）。
 
-### Week 1（以错养库，保持精简 20～40 条）
-- 挑近半年最有代表性的 **10～15 个高危/跨模块 DTS** 试跑举一反三；
-- **不要把 `kernel-facts.md` 写成百科全书**：只沉淀那些“AI 真正误报过的内部潜规则/编译宏/上游门限/闭源库边界”，每条必须带真实 `file:line` 源码证据并通过 `verify_facts.py --strict`。
+脚本会在几秒到几十秒内输出 3 个文件：
+- `bootstrap-report.md`：中文清单，列出原有 `data/` 里哪些能直接复用、哪些过期要删、哪些活跃的内部目录还没收录，以及扫描 CMake/头文件找到的默认编译宏（带精确 `file:line`）；
+- `symmetry-map.draft.json`：结合原有清单和 Git 历史共变记录自动生成的模块关联草案，让熟悉模块的同事花 10 分钟过一眼、去掉明显噪音就能转正成 `symmetry-map.json`；
+- `bootstrap-summary.json`：对应的结构化 JSON 结果。
 
-### 日常运营（团队共享 + 零负担滚雪球）
-1. **外挂共享目录**：将公司版 `symmetry-map.json` 与 `kernel-facts.md` 托管在内网独立 Git 仓，所有人设置环境变量即可自动加载（免重装 Skill）：
+（实测在 `openGauss-server` 上扫描最近 300 个提交耗时不到 10 秒，自动找出了 `18/18` 可复用事实、`20` 个未收录活跃目录、`5` 组关联目录聚类和 `25` 个构建宏候选。）
+
+### 第 2 步（第 1 周）：拿 10～15 个历史 Bug 试跑，专记“容易误判的地方”
+- 不要试图把 `kernel-facts.md` 写成大而全的技术文档，精简保持在 **20～40 条**效果最好。
+- 只记录那些 **AI 真的误报过、或者很容易看错的内部约定**（比如默认开启的编译宏、上游已拦截的条件、有意保留的兼容逻辑），每条必须附上源码里的真实 `file:line`。
+
+### 第 3 步（以后日常）：共享目录 + 定期体检
+1. 把公司自己的 `symmetry-map.json` 和 `kernel-facts.md` 放到团队共享目录或内网 Git 仓，大家设一个环境变量就能用，**不需要重新安装 Skill**：
    ```bash
    export GAUSSDB_VH_DATA_DIR=/path/to/company-vh-data
    ```
-2. **报告自动回流**：每次报告的 **Section 5「建议沉淀的新内核事实」** 会按格式吐出候选 `FACT`，人工认可后粘贴进共享 `kernel-facts.md` 即可；
-3. **CI 定期体检防漂移**：大版本合入或每月定期跑：
+2. 每次排查完，报告末尾第 5 节会自动列出“建议补充的新事实”，觉得有用直接粘贴进共享的 `kernel-facts.md`。
+3. 每个月或大版本合入后，跑一次体检脚本，防止文件改名或行号变动导致旧说明过期：
    ```bash
    python scripts/verify_facts.py --repo /path/to/internal-gaussdb --strict --check-symmetry
    ```
-   源码重构导致行号/符号/路径失效时立即告警修复，保证领域知识长期新鲜可靠。
